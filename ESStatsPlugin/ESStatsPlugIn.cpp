@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cmath>
+#include <unordered_map>
 
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
@@ -55,6 +56,12 @@ static bool RunwayNameMatches(const std::string& endName, const std::string& act
     if (e.rfind(a, 0) == 0) return true; // end starts with active
     if (a.rfind(e, 0) == 0) return true; // active starts with end
     return false;
+}
+
+
+static std::string JsonBool(bool v)
+{
+    return v ? "true" : "false";
 }
 
 
@@ -118,30 +125,32 @@ struct RunwayEnd
     std::string name;   // e.g. "27L"
     int heading = -1;   // deg, as provided by EuroScope sector element
     EuroScopePlugIn::CPosition thr; // threshold position
+    bool active_arrival = false;
+    bool active_departure = false;
 };
 
 struct TrafficItem
 {
     std::string callsign;
     std::string runway;
+    std::string sid;
     double dist_nm = 0.0;     // direct distance to threshold
     double along_nm = 0.0;    // distance along extended centreline (approx)
     double xtrack_nm = 0.0;   // cross-track to extended centreline (approx)
     int alt_ft = 0;
+    bool has_position = false;
+    double lat = 0.0;
+    double lon = 0.0;
+    std::string position_source;
+    std::string ground_state;
+    bool is_depa_state = false;
     double score = 1e9;
 };
 
-struct DebugAircraft
+
+struct RadarSnapshot
 {
-    std::string callsign;
-    bool fp_valid = false;
-    std::string org;
-    std::string dst;
-    std::string ground;
-    bool rt_valid = false;
-    bool pos_valid = false;
-    double lat = 0.0;
-    double lon = 0.0;
+    EuroScopePlugIn::CPosition pos{};
     int alt_ft = 0;
     int track_deg = -1;
     int gs_kt = -1;
@@ -440,99 +449,82 @@ void CESStatsPlugIn::PublishToModeSClient()
             }
         }
 
-        auto tryLoadFromElementType = [&](int elementType)
+        auto runwayBelongsToAirport = [&](EuroScopePlugIn::CSectorElement el) -> bool
         {
-            EuroScopePlugIn::CSectorElement el = SectorFileElementSelectFirst(elementType);
-            while (el.IsValid())
+            const char* ap = el.GetAirportName();
+            const std::string apFromAirportName = ToUpper(ap ? std::string(ap) : std::string());
+
+            const char* nm = el.GetName();
+            const std::string apFromName = ToUpper(nm ? std::string(nm) : std::string());
+
+            auto matchesAirport = [&](const std::string& s) -> bool {
+                if (s.empty()) return false;
+                if (s == airport) return true;
+                if (s.find(airport) != std::string::npos) return true;
+                return false;
+            };
+
+            if (matchesAirport(apFromAirportName) || matchesAirport(apFromName))
+                return true;
+
+            if (haveAirportPos)
             {
-                if (elementType == EuroScopePlugIn::SECTOR_ELEMENT_RUNWAY) ++runwayElementsTotal;
-                // For AIRPORT elements, GetName() is typically the ICAO.
-                // For RUNWAY elements, GetAirportName() may be populated depending on sector file format.
-                std::string apu;
-                if (elementType == EuroScopePlugIn::SECTOR_ELEMENT_AIRPORT)
-                {
-                    const char* n = el.GetName();
-                    apu = ToUpper(n ? std::string(n) : std::string());
-                }
-                else
-                {
-                    // Runway elements: airport association is not consistent across sector formats.
-                    // We'll try:
-                    //   1) GetAirportName()
-                    //   2) If empty or non-matching, also inspect GetName()
-                    //   3) If still unknown, associate by proximity to the airport ARP (if we have it)
-                    const char* ap = el.GetAirportName();
-                    std::string apFromAirportName = ToUpper(ap ? std::string(ap) : std::string());
-
-                    const char* nm = el.GetName();
-                    std::string apFromName = ToUpper(nm ? std::string(nm) : std::string());
-
-                    auto matchesAirport = [&](const std::string& s) -> bool {
-                        if (s.empty()) return false;
-                        if (s == airport) return true;
-                        // Some files use "EGXC Coningsby" or just the airport name; accept substring match on ICAO.
-                        if (s.find(airport) != std::string::npos) return true;
-                        return false;
-                    };
-
-                    if (matchesAirport(apFromAirportName)) apu = airport;
-                    else if (matchesAirport(apFromName)) apu = airport;
-                    else apu.clear();
-
-                    // Some sector file formats do not populate runway endpoint coordinates through CSectorElement::GetPosition,
-                    // but if they do, we can also associate by proximity to the airport ARP.
-                    if (apu.empty() && haveAirportPos && elementType == EuroScopePlugIn::SECTOR_ELEMENT_RUNWAY)
-                    {
-                        EuroScopePlugIn::CPosition p0{};
-                        EuroScopePlugIn::CPosition p1{};
-                        const bool has0 = el.GetPosition(&p0, 0);
-                        const bool has1 = el.GetPosition(&p1, 1);
-                        if ((has0 && HaversineNm(p0, airportPos) < 15.0) || (has1 && HaversineNm(p1, airportPos) < 15.0))
-                            apu = airport;
-                    }
-                }
-
-                if (apu == airport)
-                {
-                    if (elementType == EuroScopePlugIn::SECTOR_ELEMENT_RUNWAY) ++runwayElementsMatched;
-                    for (int idx = 0; idx <= 1; ++idx)
-                    {
-                        EuroScopePlugIn::CPosition p{};
-                        if (!el.GetPosition(&p, idx))
-                            continue;
-
-                        const char* rn = el.GetRunwayName(idx);
-                        const std::string rnu = ToUpper(rn ? std::string(rn) : std::string());
-                        const int hdg = el.GetRunwayHeading(idx);
-
-                        if (!rnu.empty() && hdg >= 0)
-                        {
-                            // If runway activity dialog is used, EuroScope marks runways active for Arrival/Departure.
-                            // Capture first active runway per category for this airport.
-                            if (elementType == EuroScopePlugIn::SECTOR_ELEMENT_RUNWAY)
-                            {
-                                if (activeLandingRwy.empty() && el.IsElementActive(false, idx)) activeLandingRwy = rnu;
-                                if (activeDepRwy.empty() && el.IsElementActive(true, idx)) activeDepRwy = rnu;
-                            }
-
-                            RunwayEnd re{};
-                            re.airport = airport;
-                            re.name = rnu;
-                            re.heading = hdg;
-                            re.thr = p;
-                            rwys.push_back(re);
-                        }
-                    }
-                }
-
-                el = SectorFileElementSelectNext(el, elementType);
+                EuroScopePlugIn::CPosition p0{};
+                EuroScopePlugIn::CPosition p1{};
+                const bool has0 = el.GetPosition(&p0, 0);
+                const bool has1 = el.GetPosition(&p1, 1);
+                if ((has0 && HaversineNm(p0, airportPos) < 15.0) || (has1 && HaversineNm(p1, airportPos) < 15.0))
+                    return true;
             }
+
+            return false;
         };
 
-        // Prefer AIRPORT elements (common in sector files), fallback to RUNWAY elements.
-        tryLoadFromElementType(EuroScopePlugIn::SECTOR_ELEMENT_AIRPORT);
-        if (rwys.empty())
-            tryLoadFromElementType(EuroScopePlugIn::SECTOR_ELEMENT_RUNWAY);
+        std::unordered_set<std::string> seenRunwayEnds;
+        EuroScopePlugIn::CSectorElement el = SectorFileElementSelectFirst(EuroScopePlugIn::SECTOR_ELEMENT_RUNWAY);
+        while (el.IsValid())
+        {
+            ++runwayElementsTotal;
+
+            if (runwayBelongsToAirport(el))
+            {
+                ++runwayElementsMatched;
+
+                for (int idx = 0; idx <= 1; ++idx)
+                {
+                    EuroScopePlugIn::CPosition p{};
+                    if (!el.GetPosition(&p, idx))
+                        continue;
+
+                    const char* rn = el.GetRunwayName(idx);
+                    const std::string rnu = ToUpper(rn ? std::string(rn) : std::string());
+                    const int hdg = el.GetRunwayHeading(idx);
+
+                    if (rnu.empty() || hdg < 0)
+                        continue;
+
+                    const bool isActiveArrival = el.IsElementActive(false, idx);
+                    const bool isActiveDeparture = el.IsElementActive(true, idx);
+                    if (activeLandingRwy.empty() && isActiveArrival) activeLandingRwy = rnu;
+                    if (activeDepRwy.empty() && isActiveDeparture) activeDepRwy = rnu;
+
+                    // Use RUNWAY elements only, and keep one coordinate set per named runway end.
+                    if (!seenRunwayEnds.insert(rnu).second)
+                        continue;
+
+                    RunwayEnd re{};
+                    re.airport = airport;
+                    re.name = rnu;
+                    re.heading = hdg;
+                    re.thr = p;
+                    re.active_arrival = isActiveArrival;
+                    re.active_departure = isActiveDeparture;
+                    rwys.push_back(re);
+                }
+            }
+
+            el = SectorFileElementSelectNext(el, EuroScopePlugIn::SECTOR_ELEMENT_RUNWAY);
+        }
     }
 
     auto scoreArrival = [&](const RunwayEnd& rwy, const EuroScopePlugIn::CPosition& acPos, int altFt) -> TrafficItem
@@ -540,6 +532,7 @@ void CESStatsPlugIn::PublishToModeSClient()
         TrafficItem t{};
         t.runway = rwy.name;
         t.alt_ft = altFt;
+        t.has_position = true;
 
         const double dist = HaversineNm(rwy.thr, acPos);
         const double brg_thr_to_ac = BearingDeg(rwy.thr, acPos);
@@ -579,24 +572,25 @@ void CESStatsPlugIn::PublishToModeSClient()
         return t;
     };
 
-    auto scoreDeparture = [&](const RunwayEnd& rwy, const EuroScopePlugIn::CPosition& acPos, int altFt) -> TrafficItem
+    auto scoreDeparture = [&](const RunwayEnd& rwy, const EuroScopePlugIn::CPosition& acPos, int altFt, bool hasPosition) -> TrafficItem
     {
         TrafficItem t{};
         t.runway = rwy.name;
         t.alt_ft = altFt;
+        t.has_position = hasPosition;
 
-        const double dist = HaversineNm(rwy.thr, acPos);
-
-        // If we don't have a reliable ground position and we treat the aircraft as at the threshold,
-        // dist will be ~0. In that case, report distance=0 and avoid bearing/heading penalties.
-        if (dist < 1e-6)
+        if (!hasPosition)
         {
+            // Keep this aircraft as a broad departure candidate for counts/debugging,
+            // but never let an unpositioned stand aircraft win "next departure".
             t.dist_nm = 0.0;
             t.along_nm = 0.0;
             t.xtrack_nm = 0.0;
-            t.score = 0.0;
+            t.score = 5000.0 + (std::max(0, altFt) / 1000.0);
             return t;
         }
+
+        const double dist = HaversineNm(rwy.thr, acPos);
 
         const double brg_thr_to_ac = BearingDeg(rwy.thr, acPos);
 
@@ -629,8 +623,39 @@ void CESStatsPlugIn::PublishToModeSClient()
     // ---- Build candidate sets --------------------------------------------
     std::vector<TrafficItem> inbound;
     std::vector<TrafficItem> depa;
-    std::vector<DebugAircraft> dbg;
-    dbg.reserve(10);
+
+    // Scan raw radar targets once so we can use genuine ground-radar positions even when a
+    // flight plan is not formally correlated. This is the closest thing the exposed API gives
+    // us to "SMR-like" ground positions.
+    std::unordered_map<std::string, RadarSnapshot> rawRadarByCallsign;
+    if (!airport.empty())
+    {
+        EuroScopePlugIn::CRadarTarget rawRt = RadarTargetSelectFirst();
+        while (rawRt.IsValid())
+        {
+            const char* rawCs = rawRt.GetCallsign();
+            const std::string rawCallsign = ToUpper(rawCs ? std::string(rawCs) : std::string());
+            if (!rawCallsign.empty())
+            {
+                auto rawPosData = rawRt.GetPosition();
+                if (rawPosData.IsValid())
+                {
+                    auto rawPos = rawPosData.GetPosition();
+                    if (PosLooksValid(rawPos))
+                    {
+                        RadarSnapshot snap{};
+                        snap.pos = rawPos;
+                        snap.alt_ft = rawPosData.GetPressureAltitude();
+                        snap.track_deg = rawPosData.GetReportedHeadingTrueNorth();
+                        snap.gs_kt = rawPosData.GetReportedGS();
+                        rawRadarByCallsign[rawCallsign] = snap;
+                    }
+                }
+            }
+
+            rawRt = RadarTargetSelectNext(rawRt);
+        }
+    }
 
     if (!airport.empty() && !rwys.empty())
     {
@@ -643,58 +668,58 @@ void CESStatsPlugIn::PublishToModeSClient()
 
             const std::string org = ToUpper(fpd.GetOrigin() ? std::string(fpd.GetOrigin()) : std::string());
             const std::string dst = ToUpper(fpd.GetDestination() ? std::string(fpd.GetDestination()) : std::string());
+            const std::string sid = ToUpper(fpd.GetSidName() ? std::string(fpd.GetSidName()) : std::string());
             const char* gs0 = fp.GetGroundState();
             const std::string gsu = ToUpper(gs0 ? std::string(gs0) : std::string());
 
-            // Lightweight debug snapshot (first 10 only)
-            if (dbg.size() < 10)
-            {
-                DebugAircraft d{};
-                d.callsign = callsign;
-                d.fp_valid = fpd.IsReceived();
-                d.org = ToUpper(fpd.GetOrigin() ? std::string(fpd.GetOrigin()) : std::string());
-                d.dst = ToUpper(fpd.GetDestination() ? std::string(fpd.GetDestination()) : std::string());
-                d.ground = ToUpper(fp.GetGroundState() ? std::string(fp.GetGroundState()) : std::string());
-
-                EuroScopePlugIn::CRadarTarget drt = fp.GetCorrelatedRadarTarget();
-                d.rt_valid = drt.IsValid();
-                if (d.rt_valid)
-                {
-                    auto dpos = drt.GetPosition();
-                    d.pos_valid = dpos.IsValid();
-                    if (d.pos_valid)
-                    {
-                        auto p = dpos.GetPosition();
-                        d.lat = p.m_Latitude;
-                        d.lon = p.m_Longitude;
-                        d.alt_ft = dpos.GetPressureAltitude();
-                        d.track_deg = dpos.GetReportedHeadingTrueNorth();
-                        d.gs_kt = dpos.GetReportedGS();
-                    }
-                }
-
-                dbg.push_back(d);
-            }
 
             EuroScopePlugIn::CRadarTarget rt = fp.GetCorrelatedRadarTarget();
             bool havePos = false;
             bool haveRtPos = false;
+            bool haveRawRadarPos = false;
+            bool haveFpTrackPos = false;
             EuroScopePlugIn::CPosition pos;
             int altFt = 0;
             if (rt.IsValid()) {
                 auto posData = rt.GetPosition();
                 if (posData.IsValid()) {
-                    pos = posData.GetPosition();
-                    havePos = PosLooksValid(pos);
-                    haveRtPos = havePos;
-                    altFt = posData.GetPressureAltitude();
+                    auto p = posData.GetPosition();
+                    if (PosLooksValid(p)) {
+                        pos = p;
+                        havePos = true;
+                        haveRtPos = true;
+                        altFt = posData.GetPressureAltitude();
+                    }
                 }
             }
 
-            // NOTE: We intentionally do NOT fall back to airport ARP for missing positions here.
-            // For arrivals we require a correlated radar position (haveRtPos).
-            // For departures (DEPA), if we have no ground position we will treat the aircraft as at the
-            // active departure runway threshold (distance 0) to avoid misleading ARP-based distances.
+            if (!havePos) {
+                const auto rawIt = rawRadarByCallsign.find(callsign);
+                if (rawIt != rawRadarByCallsign.end()) {
+                    pos = rawIt->second.pos;
+                    havePos = true;
+                    haveRawRadarPos = true;
+                    altFt = rawIt->second.alt_ft;
+                }
+            }
+
+            if (!havePos) {
+                auto fpPosData = fp.GetFPTrackPosition();
+                if (fpPosData.IsValid()) {
+                    auto p = fpPosData.GetPosition();
+                    if (PosLooksValid(p)) {
+                        pos = p;
+                        havePos = true;
+                        haveFpTrackPos = true;
+                        altFt = fpPosData.GetPressureAltitude();
+                    }
+                }
+            }
+
+            // NOTE:
+            //  - Arrivals still require a correlated radar position (haveRtPos) so we only rank real airborne traffic.
+            //  - Departures may use either a correlated radar position or FP track position, which gives us a much
+            //    better chance of locating ground traffic without inventing a threshold position.
 
             if (!callsign.empty()) {
                 // Inbound to airport (requires a correlated radar position)
@@ -703,12 +728,16 @@ void CESStatsPlugIn::PublishToModeSClient()
                     // If the user has selected an active landing runway, only score against that end.
                     TrafficItem best{};
                     best.callsign = callsign;
+                    best.sid = sid;
                     bool scored = false;
                     for (const auto& r : rwys)
                     {
                         if (!activeLandingRwy.empty() && !RunwayNameMatches(r.name, activeLandingRwy))
                             continue;
                         auto t = scoreArrival(r, pos, altFt);
+                        t.lat = pos.m_Latitude;
+                        t.lon = pos.m_Longitude;
+                        t.position_source = "radar";
                         if (!scored || t.score < best.score) {
                             best = t;
                             best.callsign = callsign;
@@ -718,23 +747,40 @@ void CESStatsPlugIn::PublishToModeSClient()
                     if (scored && best.score < 1e8) inbound.push_back(best);
                 }
 
-                // Departure ground-state: typically "DEPA" (do NOT use assumed list).
-                // Some setups provide other variants; we treat any state starting with "DEP" as a departure.
-                const bool isDepa = (gsu == "DEPA" || gsu == "DEP" || (gsu.size() >= 3 && gsu.rfind("DEP", 0) == 0));
-                if (isDepa && (org.empty() || org == airport))
+                // Departure candidates:
+                //  - strong ground states (PUSH/TAXI/DEP*)
+                //  - fallback local departures from this airport that either have a usable position or a filed
+                //    departure runway matching the active departure runway.
+                const bool isStrongGroundDep =
+                    (gsu == "PUSH" || gsu == "TAXI" || gsu == "DEPA" || gsu == "DEP" ||
+                     (gsu.size() >= 3 && gsu.rfind("DEP", 0) == 0));
+                const std::string depRwyFiled = ToUpper(fpd.GetDepartureRwy() ? std::string(fpd.GetDepartureRwy()) : std::string());
+                const bool depRunwayMatchesActive = !activeDepRwy.empty() && !depRwyFiled.empty() && RunwayNameMatches(depRwyFiled, activeDepRwy);
+                const bool orgMatchesAirport = !org.empty() && org == airport;
+                const bool likelyLocalDeparture = orgMatchesAirport && !fp.GetSimulated() && (havePos || depRunwayMatchesActive);
+                const bool isDepa = orgMatchesAirport && (isStrongGroundDep || likelyLocalDeparture);
+                if (isDepa)
                 {
-                    // If the user has selected an active departure runway, ONLY score against that end.
-                    // This avoids mistakenly picking the reciprocal end (e.g. 05L instead of 23R) when
-                    // ground targets have no precise correlated radar position.
                     TrafficItem best{};
                     best.callsign = callsign;
+                    best.sid = sid;
                     bool scored = false;
                     for (const auto& r : rwys)
                     {
                         if (!activeDepRwy.empty() && !RunwayNameMatches(r.name, activeDepRwy))
                             continue;
-                        const EuroScopePlugIn::CPosition depPos = (haveRtPos ? pos : r.thr);
-                        auto t = scoreDeparture(r, depPos, altFt);
+                        const EuroScopePlugIn::CPosition depPos = havePos ? pos : r.thr;
+                        auto t = scoreDeparture(r, depPos, altFt, havePos);
+                        if (havePos) {
+                            t.lat = depPos.m_Latitude;
+                            t.lon = depPos.m_Longitude;
+                            t.position_source = haveRtPos ? "radar" : (haveRawRadarPos ? "raw_radar" : (haveFpTrackPos ? "fptrack" : "unknown"));
+                        } else {
+                            t.position_source = "threshold_fallback";
+                        }
+                        t.sid = sid;
+                        t.ground_state = gsu;
+                        t.is_depa_state = (gsu == "DEPA" || gsu == "DEP" || (gsu.size() >= 3 && gsu.rfind("DEP", 0) == 0));
                         if (!scored || t.score < best.score) {
                             best = t;
                             best.callsign = callsign;
@@ -806,17 +852,53 @@ void CESStatsPlugIn::PublishToModeSClient()
 
     TrafficItem nextDep{};
     nextDep.score = 1e9;
-    if (!depRwy.empty())
+    auto isQueueEligibleDeparture = [&](const TrafficItem& t) -> bool
     {
-        for (const auto& t : depa)
-            if (t.runway == depRwy && t.score < nextDep.score)
-                nextDep = t;
-    }
-    else
+        if (!t.has_position) return false;
+        if (t.alt_ft >= 500) return false;
+        if (t.dist_nm >= 3.0) return false;
+        return true;
+    };
+
+    auto isSameNextDepRunway = [&](const TrafficItem& t) -> bool
     {
-        for (const auto& t : depa)
-            if (t.score < nextDep.score)
-                nextDep = t;
+        return depRwy.empty() || t.runway == depRwy;
+    };
+
+    auto departureStatePriority = [&](const TrafficItem& t) -> int
+    {
+        if (t.is_depa_state) return 3;
+        if (t.ground_state == "TAXI") return 2;
+        if (t.ground_state == "PUSH") return 1;
+        return 0; // no state / anything else ignored for next_departure
+    };
+
+    auto betterByNearestThreshold = [&](const TrafficItem& cand, const TrafficItem& best) -> bool
+    {
+        if (best.callsign.empty()) return true;
+        if (cand.dist_nm != best.dist_nm) return cand.dist_nm < best.dist_nm;
+        if (cand.xtrack_nm != best.xtrack_nm) return cand.xtrack_nm < best.xtrack_nm;
+        return cand.callsign < best.callsign;
+    };
+
+    int bestNextDepPriority = 0;
+    for (const auto& t : depa)
+    {
+        if (!isSameNextDepRunway(t)) continue;
+        if (!isQueueEligibleDeparture(t)) continue;
+
+        const int pri = departureStatePriority(t);
+        if (pri <= 0) continue;
+
+        if (pri > bestNextDepPriority)
+        {
+            nextDep = t;
+            bestNextDepPriority = pri;
+            continue;
+        }
+
+        if (pri == bestNextDepPriority && betterByNearestThreshold(t, nextDep))
+            nextDep = t;
     }
 
     // ---- JSON payload -----------------------------------------------------
@@ -832,6 +914,7 @@ void CESStatsPlugIn::PublishToModeSClient()
        << "\"have_airport_pos\":" << (haveAirportPos ? "true" : "false") << ","
        << "\"active_landing_runway\":\"" << JsonEscape(activeLandingRwy) << "\"," 
        << "\"active_departure_runway\":\"" << JsonEscape(activeDepRwy) << "\","
+       << "\"departure_sid\":\"" << JsonEscape(nextDep.score < 1e8 ? nextDep.sid : std::string()) << "\","
        << "\"assumed_now\":" << m_assumedNow << ","
        << "\"handled_session\":" << m_handledSession << ","
        << "\"assumed_list\":[";
@@ -851,12 +934,19 @@ void CESStatsPlugIn::PublishToModeSClient()
             return;
         }
         ss << "{"
-           << "\"callsign\":\"" << JsonEscape(t.callsign) << "\","
-           << "\"runway\":\"" << JsonEscape(t.runway) << "\","
+           << "\"callsign\":\"" << JsonEscape(t.callsign) << "\"," 
+           << "\"runway\":\"" << JsonEscape(t.runway) << "\"," 
+           << "\"sid\":\"" << JsonEscape(t.sid) << "\"," 
            << "\"dist_nm\":" << t.dist_nm << ","
            << "\"along_nm\":" << t.along_nm << ","
            << "\"xtrack_nm\":" << t.xtrack_nm << ","
            << "\"alt_ft\":" << t.alt_ft << ","
+           << "\"has_position\":" << JsonBool(t.has_position) << ","
+           << "\"position_source\":\"" << JsonEscape(t.position_source) << "\"," 
+           << "\"ground_state\":\"" << JsonEscape(t.ground_state) << "\"," 
+           << "\"is_depa_state\":" << JsonBool(t.is_depa_state) << ","
+           << "\"lat\":" << t.lat << ","
+           << "\"lon\":" << t.lon << ","
            << "\"score\":" << t.score
            << "}";
     };
@@ -876,12 +966,19 @@ void CESStatsPlugIn::PublishToModeSClient()
             if (!first) ss << ",";
             first = false;
             ss << "{"
-               << "\"callsign\":\"" << JsonEscape(t.callsign) << "\","
-               << "\"runway\":\"" << JsonEscape(t.runway) << "\","
+               << "\"callsign\":\"" << JsonEscape(t.callsign) << "\"," 
+               << "\"runway\":\"" << JsonEscape(t.runway) << "\"," 
+               << "\"sid\":\"" << JsonEscape(t.sid) << "\"," 
                << "\"dist_nm\":" << t.dist_nm << ","
                << "\"along_nm\":" << t.along_nm << ","
                << "\"xtrack_nm\":" << t.xtrack_nm << ","
                << "\"alt_ft\":" << t.alt_ft << ","
+               << "\"has_position\":" << JsonBool(t.has_position) << ","
+               << "\"position_source\":\"" << JsonEscape(t.position_source) << "\"," 
+               << "\"ground_state\":\"" << JsonEscape(t.ground_state) << "\"," 
+               << "\"is_depa_state\":" << JsonBool(t.is_depa_state) << ","
+               << "\"lat\":" << t.lat << ","
+               << "\"lon\":" << t.lon << ","
                << "\"score\":" << t.score
                << "}";
         }
@@ -892,25 +989,18 @@ void CESStatsPlugIn::PublishToModeSClient()
     ss << ",";
     emitArray("depa", depa);
 
-    // Debug block (safe: first 10 aircraft only)
-    ss << ",\"debug_aircraft\":[";
-    for (size_t i = 0; i < dbg.size(); ++i)
+    ss << ",\"runway_debug\":[";
+    for (size_t i = 0; i < rwys.size(); ++i)
     {
         if (i) ss << ",";
-        const auto& d = dbg[i];
+        const auto& r = rwys[i];
         ss << "{";
-        ss << "\"callsign\":\"" << JsonEscape(d.callsign) << "\",";
-        ss << "\"fp_received\":" << (d.fp_valid ? "true" : "false") << ",";
-        ss << "\"org\":\"" << JsonEscape(d.org) << "\",";
-        ss << "\"dst\":\"" << JsonEscape(d.dst) << "\",";
-        ss << "\"ground\":\"" << JsonEscape(d.ground) << "\",";
-        ss << "\"rt_valid\":" << (d.rt_valid ? "true" : "false") << ",";
-        ss << "\"pos_valid\":" << (d.pos_valid ? "true" : "false") << ",";
-        ss << "\"lat\":" << d.lat << ",";
-        ss << "\"lon\":" << d.lon << ",";
-        ss << "\"alt_ft\":" << d.alt_ft << ",";
-        ss << "\"track_deg\":" << d.track_deg << ",";
-        ss << "\"gs_kt\":" << d.gs_kt;
+        ss << "\"runway\":\"" << JsonEscape(r.name) << "\",";
+        ss << "\"heading\":" << r.heading << ",";
+        ss << "\"lat\":" << r.thr.m_Latitude << ",";
+        ss << "\"lon\":" << r.thr.m_Longitude << ",";
+        ss << "\"active_arrival\":" << JsonBool(r.active_arrival) << ",";
+        ss << "\"active_departure\":" << JsonBool(r.active_departure);
         ss << "}";
     }
     ss << "]";
